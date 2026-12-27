@@ -14,6 +14,8 @@ data/
 
 # Model Weights, Checkpoints & Training Runs
 runs/
+model/*
+!model/.gitkeep
 *.pt
 *.pth
 *.onnx
@@ -35,3 +37,6 @@ ENV/
 # Mac / Linux OS files
 .DS_Store
 Thumbs.db
+
+# Gambar lokal
+*.png
