@@ -119,6 +119,7 @@
     cursor: pointer;
     height: 4px;
   }
+  input[type="range"]:disabled { opacity: 0.4; cursor: not-allowed; }
 
   /* Buttons */
   .btn {
@@ -314,7 +315,7 @@
 <header>
   <div>
     <div class="brand-title">Sistem Deteksi Fertilitas Telur</div>
-    <div class="brand-subtitle">YOLO11n Detector + MobileNetV2 Classifier</div>
+    <div class="brand-subtitle">YOLOv8 Deteksi+Klasifikasi Langsung / YOLO11n + MobileNetV2</div>
   </div>
   <div id="statusBadge" class="status-badge">
     <span class="status-dot"></span>
@@ -330,20 +331,33 @@
 
     <div class="form-group">
       <div class="form-label">
-        <label for="classifierSelect">Model Klasifikasi</label>
+        <label for="modelSelect">Model Deteksi &amp; Klasifikasi</label>
       </div>
-      <select id="classifierSelect" class="form-control">
-        {% if classifier_files %}
-          {% for f in classifier_files %}
-          <option value="{{ f }}" {% if f == default_classifier %}selected{% endif %}>
-            {{ f }}{% if f == default_classifier %} (Default){% endif %}
-          </option>
-          {% endfor %}
+      <select id="modelSelect" class="form-control">
+        {% if direct_models or classifier_files %}
+          {% if direct_models %}
+          <optgroup label="Langsung (satu model YOLO)">
+            {% for f in direct_models %}
+            <option value="{{ f }}" data-mode="direct" {% if f == default_model %}selected{% endif %}>
+              {{ f }} - Deteksi + Klasifikasi Langsung{% if f == default_model %} (Default){% endif %}
+            </option>
+            {% endfor %}
+          </optgroup>
+          {% endif %}
+          {% if classifier_files %}
+          <optgroup label="Dua Tahap (YOLO Detector + Classifier)">
+            {% for f in classifier_files %}
+            <option value="{{ f }}" data-mode="two_stage" {% if f == default_model %}selected{% endif %}>
+              {{ f }}{% if f == default_model %} (Default){% endif %}
+            </option>
+            {% endfor %}
+          </optgroup>
+          {% endif %}
         {% else %}
           <option value="" disabled>Tidak ada file .pt di folder model/</option>
         {% endif %}
       </select>
-      <div class="form-desc">{{ classifier_files|length }} file terdeteksi.</div>
+      <div class="form-desc" id="modelModeHint">{{ (direct_models|length) + (classifier_files|length) }} model tersedia.</div>
     </div>
 
     <div class="form-group">
@@ -465,6 +479,26 @@
   $('sliderThr').addEventListener('input', e => $('valThr').textContent = e.target.value);
   $('sliderMargin').addEventListener('input', e => $('valMargin').textContent = e.target.value + '%');
 
+  // Info & state parameter sesuai mode model terpilih
+  function updateModelMode() {
+    const sel = $('modelSelect');
+    if (!sel) return;
+    const opt = sel.options[sel.selectedIndex];
+    const isDirect = opt && opt.dataset.mode === 'direct';
+    const hint = $('modelModeHint');
+    if (isDirect) {
+      hint.textContent = 'YOLO langsung mendeteksi sekaligus mengklasifikasi fertile/infertile. Threshold Fertile & Crop Margin tidak dipakai.';
+    } else if (sel.value) {
+      hint.textContent = 'Dua tahap: YOLO mendeteksi telur lalu classifier mengklasifikasi crop.';
+    } else {
+      hint.textContent = 'Tidak ada model tersedia di folder model/.';
+    }
+    $('sliderThr').disabled = isDirect;
+    $('sliderMargin').disabled = isDirect;
+  }
+  $('modelSelect').addEventListener('change', updateModelMode);
+  updateModelMode();
+
   // Dropzone Events
   dropzone.addEventListener('click', () => fileInput.click());
   fileInput.addEventListener('change', e => {
@@ -532,7 +566,7 @@
     fd.append('det_conf', $('sliderConf').value);
     fd.append('thr_fertile', $('sliderThr').value);
     fd.append('crop_margin', $('sliderMargin').value);
-    fd.append('classifier_file', $('classifierSelect').value);
+    fd.append('model_file', $('modelSelect').value);
 
     try {
       const res = await fetch('/api/predict', { method: 'POST', body: fd });

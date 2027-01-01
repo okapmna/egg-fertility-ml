@@ -1,12 +1,13 @@
 """Web demo deteksi + klasifikasi fertilitas telur.
 
-Pipeline:
-    Gambar -> YOLO11n (deteksi telur) -> crop per box (batch) -> Classifier pilihan (fertile/infertile)
+Pipeline yang didukung:
+    1. Dua tahap: Gambar -> YOLO11n (deteksi telur) -> crop per box -> Classifier MobileNetV2
+    2. Langsung: Gambar -> YOLOv8 (deteksi + klasifikasi fertile/infertile sekaligus)
 
 Fitur Utama:
     - Multi-file upload (batch processing seperti Streamlit)
     - Batch inference pada MobileNetV2 (jauh lebih cepat dan responsif)
-    - Pemilihan model dinamis dari folder model/
+    - Pemilihan model dinamis dari folder model/ (two-stage atau YOLOv8 langsung)
     - Perhitungan metrik lengkap (KPI cards, fertility rate %)
     - Tampilan side-by-side (Original vs Annotated)
 
@@ -21,6 +22,7 @@ import io
 import os
 import time
 from pathlib import Path
+from typing import Optional
 
 from flask import Flask, jsonify, render_template, request
 from PIL import Image, ImageDraw
@@ -50,23 +52,70 @@ app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_MB * 1024 * 1024
 _detector = None
 _det_error = None
 
+# Cache model YOLO per nama file: {filename: (mtime, model)}
+_yolo_models: dict = {}
+
 # Cache classifier per nama file: {filename: {"model": ..., "tf": ..., "device": ...}}
 _classifiers: dict = {}
 _cls_global_device = None
 
 
 # ------------------------------------------------- helper: scan model folder
+def _is_yolo_filename(filename: str) -> bool:
+    """True jika nama file termasuk model Ultralytics YOLO."""
+    name_lower = Path(filename).stem.lower()
+    return any(kw in name_lower for kw in _YOLO_KEYWORDS)
+
+
+def _target_class_from_name(name) -> Optional[str]:
+    """Petakan nama kelas model YOLO ke salah satu TARGET_CLASSES."""
+    low = str(name).strip().lower()
+    if any(h in low for h in ("infertile", "infertil", "non-fertile", "non fertile", "tidak subur", "tidak fertil")):
+        return "infertile"
+    if any(h in low for h in ("fertile", "fertil", "subur")):
+        return "fertile"
+    return None
+
+
 def _scan_classifier_files() -> list[str]:
-    """Kembalikan list nama file .pt di MODEL_DIR yang merupakan classifier."""
+    """Kembalikan list nama file .pt di MODEL_DIR yang merupakan classifier two-stage."""
     if not MODEL_DIR.exists():
         return []
     files = []
     for f in sorted(MODEL_DIR.glob("*.pt")):
-        name_lower = f.stem.lower()
-        is_yolo = any(kw in name_lower for kw in _YOLO_KEYWORDS)
-        if not is_yolo:
+        if not _is_yolo_filename(f.name):
             files.append(f.name)
     return files
+
+
+def _scan_direct_models() -> list[str]:
+    """Kembalikan file .pt YOLO yang bisa deteksi + klasifikasi fertile/infertile langsung.
+
+    Contoh: model/yolov8.pt dengan kelas {0: 'fertile', 1: 'infertile'}.
+    Model YOLO COCO biasa (mis. yolo11n.pt) tidak dimasukkan karena tidak punya kelas telur.
+    """
+    if not MODEL_DIR.exists():
+        return []
+    files = []
+    for f in sorted(MODEL_DIR.glob("*.pt")):
+        if not _is_yolo_filename(f.name):
+            continue
+        try:
+            model = _load_yolo_model(f.name)
+        except Exception:
+            continue
+        if _is_direct_classifier_model(model):
+            files.append(f.name)
+    return files
+
+
+def _is_direct_classifier_model(model) -> bool:
+    """True jika model YOLO punya task detect/classify dengan kelas fertile/infertile."""
+    if getattr(model, "task", None) not in ("detect", "classify"):
+        return False
+    names = getattr(model, "names", None) or {}
+    values = names.values() if isinstance(names, dict) else names
+    return any(_target_class_from_name(name) is not None for name in values)
 
 
 def _default_classifier_file() -> str:
@@ -78,24 +127,57 @@ def _default_classifier_file() -> str:
     return files[0] if files else ""
 
 
+def _default_model_file() -> str:
+    """Pilih model default: utamakan model YOLO langsung (yolov8.pt), lalu classifier."""
+    direct_files = _scan_direct_models()
+    if direct_files:
+        for name in direct_files:
+            if "yolov8" in name.lower():
+                return name
+        return direct_files[0]
+    return _default_classifier_file()
+
+
 # ------------------------------------------------- loading model
+def _load_yolo_model(filename: str):
+    """Muat (dan cache) model Ultralytics YOLO berdasarkan nama file di MODEL_DIR."""
+    path = MODEL_DIR / filename
+    if not path.exists():
+        raise RuntimeError(f"File model YOLO tidak ditemukan: {path}")
+
+    mtime = path.stat().st_mtime
+    cached = _yolo_models.get(filename)
+    if cached is not None and cached[0] == mtime:
+        return cached[1]
+
+    try:
+        from ultralytics import YOLO
+    except ImportError as e:
+        raise RuntimeError(
+            f"Dependensi belum terinstal ({e}). Aktifkan venv dan jalankan: pip install -r requirements-web.txt"
+        ) from e
+
+    model = YOLO(str(path))
+    _yolo_models[filename] = (mtime, model)
+    return model
+
+
 def _ensure_detector():
     """Muat YOLO detector sekali secara lazy."""
     global _detector, _det_error
     if _detector is not None:
         return
     _det_error = None
-    try:
-        from ultralytics import YOLO
-    except ImportError as e:
-        _det_error = f"Dependensi belum terinstal ({e}). Aktifkan venv dan jalankan: pip install -r requirements-web.txt"
-        raise RuntimeError(_det_error) from e
 
     det_path = MODEL_DIR / DETECTOR_FILE
     if not det_path.exists():
         _det_error = f"File detector tidak ditemukan: {det_path}"
         raise RuntimeError(_det_error)
-    _detector = YOLO(str(det_path))
+    try:
+        _detector = _load_yolo_model(DETECTOR_FILE)
+    except Exception as e:
+        _det_error = str(e)
+        raise RuntimeError(_det_error) from e
 
 
 def _load_classifier(cls_filename: str):
@@ -264,6 +346,89 @@ def run_pipeline(
     return detections, timing
 
 
+def run_direct_pipeline(
+    image: Image.Image,
+    det_conf: float,
+    model_filename: str,
+):
+    """Jalankan deteksi + klasifikasi langsung dengan satu model YOLO (mis. yolov8.pt)."""
+    t_start = time.time()
+    model = _load_yolo_model(model_filename)
+    W, H = image.size
+    names = getattr(model, "names", None) or {}
+
+    def _class_label(cls_idx: int) -> str:
+        if isinstance(names, dict):
+            return str(names.get(cls_idx, ""))
+        try:
+            return str(names[cls_idx])
+        except (IndexError, TypeError):
+            return ""
+
+    # 1. Satu kali inferensi YOLO: box + kelas fertile/infertile sekaligus
+    t_det0 = time.time()
+    res = model.predict(
+        source=image,
+        conf=det_conf,
+        iou=0.6,
+        imgsz=DET_IMGSZ,
+        agnostic_nms=True,
+        verbose=False,
+    )[0]
+    det_time_ms = round((time.time() - t_det0) * 1000, 1)
+
+    detections = []
+    task = getattr(model, "task", "detect")
+
+    if task == "classify":
+        # Model klasifikasi YOLO (satu gambar -> satu label)
+        probs = getattr(res, "probs", None)
+        if probs is not None:
+            cls_idx = int(probs.top1)
+            conf = float(probs.top1conf)
+            target = _target_class_from_name(_class_label(cls_idx))
+            if target is not None:
+                detections.append({
+                    "box": [0.0, 0.0, float(W), float(H)],
+                    "cls": target,
+                    "cls_id": TARGET_CLASSES.index(target),
+                    "prob": round(conf, 4),
+                })
+    else:
+        # Model deteksi YOLO yang sudah dilatih dengan kelas fertile/infertile
+        boxes = getattr(res, "boxes", None)
+        if boxes is not None and len(boxes) > 0:
+            xyxy = boxes.xyxy.cpu().numpy()
+            classes = boxes.cls.cpu().numpy().astype(int)
+            confs = boxes.conf.cpu().numpy()
+            for box, cls_idx, conf in zip(xyxy, classes, confs):
+                target = _target_class_from_name(_class_label(int(cls_idx)))
+                if target is None:
+                    continue
+                x0, y0, x1, y1 = (float(v) for v in box)
+                x0, y0 = max(0.0, x0), max(0.0, y0)
+                x1, y1 = min(float(W), x1), min(float(H), y1)
+                if x1 <= x0 or y1 <= y0:
+                    continue
+                detections.append({
+                    "box": [
+                        round(x0, 1), round(y0, 1),
+                        round(x1, 1), round(y1, 1),
+                    ],
+                    "cls": target,
+                    "cls_id": TARGET_CLASSES.index(target),
+                    "prob": round(float(conf), 4),
+                })
+
+    total_time_ms = round((time.time() - t_start) * 1000, 1)
+    timing = {
+        "det_ms": det_time_ms,
+        "cls_ms": 0.0,
+        "total_ms": total_time_ms,
+    }
+    return detections, timing
+
+
 def annotate_image(image: Image.Image, detections):
     """Gambar box + label ke salinan gambar dengan visual modern."""
     out = image.copy()
@@ -292,25 +457,32 @@ def _img_to_data_url(image: Image.Image) -> str:
 @app.get("/")
 def index():
     classifier_files = _scan_classifier_files()
-    default_cls = _default_classifier_file()
+    direct_models = _scan_direct_models()
+    default_model = _default_model_file()
     return render_template(
         "index.html",
         det_conf=DET_CONF_DEFAULT,
         thr_fertile=THR_FERTILE_DEFAULT,
         crop_margin=round(CROP_MARGIN_DEFAULT * 100),
         classifier_files=classifier_files,
-        default_classifier=default_cls,
+        direct_models=direct_models,
+        default_model=default_model,
+        default_classifier=_default_classifier_file(),
     )
 
 
 @app.get("/api/models")
 def list_models():
-    """Kembalikan daftar classifier yang tersedia dan info detector."""
+    """Kembalikan daftar model yang tersedia (langsung & two-stage) dan info detector."""
     classifier_files = _scan_classifier_files()
+    direct_models = _scan_direct_models()
     return jsonify({
         "detector": DETECTOR_FILE,
         "classifiers": classifier_files,
+        "direct_models": direct_models,
+        "models": direct_models + classifier_files,
         "default_classifier": _default_classifier_file(),
+        "default_model": _default_model_file(),
     })
 
 
@@ -320,14 +492,17 @@ def health():
     try:
         import torch
         _ensure_detector()
-        default_cls = _default_classifier_file()
+        classifier_files = _scan_classifier_files()
+        direct_models = _scan_direct_models()
         ok = True
         info = {
             "device": "CUDA (GPU)" if torch.cuda.is_available() else "CPU",
             "cuda": torch.cuda.is_available(),
             "detector": DETECTOR_FILE,
-            "default_classifier": default_cls,
-            "classifiers_available": _scan_classifier_files(),
+            "default_classifier": _default_classifier_file(),
+            "default_model": _default_model_file(),
+            "classifiers_available": classifier_files,
+            "direct_models_available": direct_models,
         }
     except Exception as e:
         ok = False
@@ -357,12 +532,19 @@ def predict():
     thr_fertile = min(max(thr_fertile, 0.01), 0.99)
     crop_margin = min(max(crop_margin, 0.0), 0.50)
 
-    cls_filename = request.form.get("classifier_file", "").strip()
-    available = _scan_classifier_files()
-    if not cls_filename or cls_filename not in available:
-        cls_filename = _default_classifier_file()
-    if not cls_filename:
-        return jsonify({"ok": False, "error": "Tidak ada file classifier (.pt) di folder model/."}), 503
+    direct_files = _scan_direct_models()
+    classifier_files = _scan_classifier_files()
+    available_models = direct_files + classifier_files
+    model_filename = (
+        request.form.get("model_file")
+        or request.form.get("classifier_file")
+        or ""
+    ).strip()
+    if not model_filename or model_filename not in available_models:
+        model_filename = _default_model_file()
+    if not model_filename:
+        return jsonify({"ok": False, "error": "Tidak ada file model (.pt) di folder model/."}), 503
+    is_direct = model_filename in direct_files
 
     results = []
     agg_fertile = 0
@@ -378,9 +560,14 @@ def predict():
             continue
 
         try:
-            detections, timing = run_pipeline(
-                image, det_conf, thr_fertile, cls_filename, crop_margin
-            )
+            if is_direct:
+                detections, timing = run_direct_pipeline(
+                    image, det_conf, model_filename
+                )
+            else:
+                detections, timing = run_pipeline(
+                    image, det_conf, thr_fertile, model_filename, crop_margin
+                )
         except Exception as e:
             return jsonify({"ok": False, "error": f"Error saat inferensi: {e}"}), 503
 
@@ -411,7 +598,10 @@ def predict():
     first = results[0]
     return jsonify({
         "ok": True,
-        "classifier_used": cls_filename,
+        "pipeline": "direct" if is_direct else "two_stage",
+        "model_used": model_filename,
+        # Field backward-compatible: untuk mode direct berisi nama model YOLO langsung
+        "classifier_used": model_filename,
         "summary": {
             "total_images": len(results),
             "total_detected": agg_total,
